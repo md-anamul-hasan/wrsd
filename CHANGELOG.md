@@ -2,7 +2,7 @@
 
 All notable changes to WRSD. Versioning follows [Semantic Versioning](https://semver.org/); the version lives in `Directory.Build.props`.
 
-## [2.2.1] - Unreleased
+## [2.2.1] - 2026-12-27
 
 ### Security
 - **Undo, redo and remediation scripts could delete registry keys that were always there.** Any key missing from the first snapshot counted as added. Now: no script is made from snapshots with different scopes, computers or accounts; keys a scan could not read are recorded and left out; a scan root itself is never deleted. Do not import scripts made by 2.2.0 or earlier without checking every `[-` line.
