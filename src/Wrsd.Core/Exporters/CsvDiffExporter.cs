@@ -37,6 +37,8 @@ public static class CsvDiffExporter
     private static string Escape(string? value)
     {
         if (string.IsNullOrEmpty(value)) return "\"\"";
+        // Excel runs text that starts like a formula, and registry data can come from an untrusted installer
+        if (value[0] is '=' or '+' or '-' or '@' or '\t' or '\r') value = "'" + value;
         if (value.Contains(',') || value.Contains('"') || value.Contains('\n') || value.Contains('\r'))
         {
             return $"\"{value.Replace("\"", "\"\"")}\"";

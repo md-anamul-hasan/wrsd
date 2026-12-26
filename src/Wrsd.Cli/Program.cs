@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text;
 using Wrsd.Core.Diff;
 using Wrsd.Core.Exporters;
 using Wrsd.Core.Models;
@@ -98,6 +99,10 @@ static async Task<int> HandleSnapshotAsync(string[] args)
     var snapshot = await scanner.TakeSnapshotAsync(preset, progress: progress);
     Console.WriteLine();
     Console.WriteLine($"Snapshot complete in {snapshot.Duration.TotalSeconds:F2}s. Total keys: {snapshot.KeyCount:N0}, values: {snapshot.ValueCount:N0}.");
+    if (snapshot.UnreadableKeys.Count > 0)
+    {
+        Console.WriteLine($"{snapshot.UnreadableKeys.Count:N0} keys could not be read. Changes to them will not be reported; run as administrator to include them.");
+    }
 
     Console.WriteLine($"Saving compressed snapshot to: {outputPath}...");
     await SnapshotSerializer.SaveToFileAsync(snapshot, outputPath);
@@ -171,6 +176,19 @@ static async Task<int> HandleDiffAsync(string[] args)
     Console.ResetColor();
     Console.WriteLine($"  [*] Telemetry Noise:{report.NoiseKeysCount:N0} keys");
 
+    if (report.UncertainKeys.Count > 0)
+    {
+        Console.WriteLine($"  [?] Not compared:   {report.UncertainKeys.Count:N0} keys that one of the scans could not read");
+    }
+
+    string? scriptBlockReason = SnapshotScope.GetScriptBlockReason(baseline, target);
+    if (scriptBlockReason != null)
+    {
+        Console.ForegroundColor = ConsoleColor.Yellow;
+        Console.WriteLine($"\nWarning: {scriptBlockReason}");
+        Console.ResetColor();
+    }
+
     if (persistenceOnly && report.PersistenceRisksCount > 0)
     {
         Console.WriteLine("\nFlagged Persistence Entries:");
@@ -183,17 +201,13 @@ static async Task<int> HandleDiffAsync(string[] args)
     if (undoRegPath != null)
     {
         Console.WriteLine($"Exporting Undo script to {undoRegPath}...");
-        string undoContent = RegFileExporter.GenerateUndoReg(report, includeNoise: !hideNoise);
-        await File.WriteAllTextAsync(undoRegPath, undoContent);
-        Console.WriteLine("Undo script exported.");
+        await WriteScriptAsync(undoRegPath, "Undo", () => RegFileExporter.BuildUndo(report, includeNoise: !hideNoise));
     }
 
     if (redoRegPath != null)
     {
         Console.WriteLine($"Exporting Redo script to {redoRegPath}...");
-        string redoContent = RegFileExporter.GenerateRedoReg(report, includeNoise: !hideNoise);
-        await File.WriteAllTextAsync(redoRegPath, redoContent);
-        Console.WriteLine("Redo script exported.");
+        await WriteScriptAsync(redoRegPath, "Redo", () => RegFileExporter.BuildRedo(report, includeNoise: !hideNoise));
     }
 
     if (jsonPath != null)
@@ -212,5 +226,25 @@ static async Task<int> HandleDiffAsync(string[] args)
         Console.WriteLine("HTML report exported.");
     }
 
-    return 0;
+    return scriptBlockReason != null && (undoRegPath != null || redoRegPath != null) ? 2 : 0;
+
+    async Task WriteScriptAsync(string path, string name, Func<RegScript> build)
+    {
+        if (scriptBlockReason != null)
+        {
+            Console.ForegroundColor = ConsoleColor.Red;
+            Console.WriteLine($"{name} script not written, see the warning above.");
+            Console.ResetColor();
+            return;
+        }
+
+        var script = build();
+        // Registry Editor reads a .reg file as Unicode only when it is UTF-16
+        await File.WriteAllTextAsync(path, script.Text, Encoding.Unicode);
+        Console.WriteLine($"{name} script exported. It deletes {script.DeletedKeys.Count:N0} keys and {script.DeletedValueCount:N0} values; review it before importing.");
+        if (script.SkippedItems.Count > 0)
+        {
+            Console.WriteLine($"{script.SkippedItems.Count:N0} items could not be written safely; they are listed at the top of the script.");
+        }
+    }
 }

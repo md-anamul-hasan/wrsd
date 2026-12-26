@@ -663,7 +663,8 @@ public sealed class MainViewModel : ObservableObject
         _scanCts = new CancellationTokenSource();
 
         IsScanning = true;
-        StatusMessage = $"Capturing Target Snapshot ({SelectedPreset})...";
+        // The second scan has to look at the same keys as the first, whatever the scope box says now
+        StatusMessage = $"Capturing Target Snapshot ({BaselineSnapshot.ScopePreset}, same scope as the baseline)...";
 
         var progress = new Progress<RegistryScanProgress>(p =>
         {
@@ -672,7 +673,7 @@ public sealed class MainViewModel : ObservableObject
 
         try
         {
-            var target = await _scanner.TakeSnapshotAsync(SelectedPreset, progress: progress, cancellationToken: _scanCts.Token);
+            var target = await _scanner.TakeSnapshotAsync(BaselineSnapshot.ScopePreset, SnapshotScope.GetRoots(BaselineSnapshot), progress: progress, cancellationToken: _scanCts.Token);
             target.Name = $"Target ({DateTime.Now:HH:mm:ss})";
             TargetSnapshot = target;
 
@@ -685,7 +686,7 @@ public sealed class MainViewModel : ObservableObject
 
             StatusMessage = "Calculating snapshot differences...";
             DiffReport = SnapshotDiffEngine.Compare(BaselineSnapshot, target);
-            StatusMessage = $"Diff complete: {DiffReport.TotalKeysChanged:N0} keys changed in {DiffReport.CalculationTime.TotalMilliseconds:F0}ms.";
+            StatusMessage = $"Diff complete: {DiffReport.TotalKeysChanged:N0} keys changed in {DiffReport.CalculationTime.TotalMilliseconds:F0}ms.{DescribeLimits(DiffReport)}";
 
             // Save target to Vault automatically
             try
@@ -734,6 +735,7 @@ public sealed class MainViewModel : ObservableObject
                 if (TargetSnapshot != null)
                 {
                     DiffReport = SnapshotDiffEngine.Compare(BaselineSnapshot, TargetSnapshot);
+                    StatusMessage += DescribeLimits(DiffReport);
                 }
             }
             catch (Exception ex)
@@ -767,7 +769,7 @@ public sealed class MainViewModel : ObservableObject
                 IsScanning = true;
                 TargetSnapshot = await SnapshotSerializer.LoadFromFileAsync(ofd.FileName);
                 DiffReport = SnapshotDiffEngine.Compare(BaselineSnapshot, TargetSnapshot);
-                StatusMessage = $"Loaded target & calculated diff: {DiffReport.TotalKeysChanged:N0} keys changed.";
+                StatusMessage = $"Loaded target & calculated diff: {DiffReport.TotalKeysChanged:N0} keys changed.{DescribeLimits(DiffReport)}";
             }
             catch (Exception ex)
             {
@@ -882,9 +884,50 @@ public sealed class MainViewModel : ObservableObject
         SelectedKey = null;
     }
 
+    private static string DescribeLimits(SnapshotDiffReport report)
+    {
+        if (!SnapshotScope.IsSame(report.Baseline, report.Target))
+        {
+            return " The snapshots have different scopes: only the shared part was compared and no undo script can be made.";
+        }
+        return report.UncertainKeys.Count > 0 ? $" {report.UncertainKeys.Count:N0} keys that one scan could not read were left out." : string.Empty;
+    }
+
+    /// <summary>Builds a script and lets the user see what it deletes first. Null when that is not safe or not wanted.</summary>
+    private static RegScript? PrepareScript(SnapshotDiffReport report, string name, Func<RegScript> build)
+    {
+        if (SnapshotScope.GetScriptBlockReason(report.Baseline, report.Target) is { } reason)
+        {
+            MessageBox.Show(reason, $"No {name} Script Can Be Made", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return null;
+        }
+
+        var script = build();
+        if (script.DeletedKeys.Count == 0 && script.DeletedValueCount == 0 && script.SkippedItems.Count == 0) return script;
+
+        const int shown = 10;
+        string message = $"Importing this script deletes {script.DeletedKeys.Count:N0} registry keys (with everything below them) and {script.DeletedValueCount:N0} values.";
+        if (script.DeletedKeys.Count > 0)
+        {
+            // Shortest first: these take the most with them
+            message += "\n\n" + string.Join("\n", script.DeletedKeys.OrderBy(k => k.Length).Take(shown));
+            if (script.DeletedKeys.Count > shown) message += $"\n... and {script.DeletedKeys.Count - shown:N0} more";
+        }
+        if (script.SkippedItems.Count > 0)
+        {
+            message += $"\n\n{script.SkippedItems.Count:N0} items could not be written safely and are listed at the top of the script.";
+        }
+
+        return MessageBox.Show($"{message}\n\nSave the script?", $"Review {name} Script", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) == MessageBoxResult.Yes
+            ? script
+            : null;
+    }
+
     private async Task ExportUndoRegAsync()
     {
         if (DiffReport == null) return;
+        var report = DiffReport;
+        if (PrepareScript(report, "Undo", () => RegFileExporter.BuildUndo(report)) is not { } script) return;
 
         var sfd = new SaveFileDialog
         {
@@ -897,8 +940,7 @@ public sealed class MainViewModel : ObservableObject
         {
             try
             {
-                string regContent = RegFileExporter.GenerateUndoReg(DiffReport);
-                await File.WriteAllTextAsync(sfd.FileName, regContent, System.Text.Encoding.Unicode);
+                await File.WriteAllTextAsync(sfd.FileName, script.Text, System.Text.Encoding.Unicode);
                 StatusMessage = $"Rollback script exported to {Path.GetFileName(sfd.FileName)}";
             }
             catch (Exception ex)
@@ -911,6 +953,8 @@ public sealed class MainViewModel : ObservableObject
     private async Task ExportRedoRegAsync()
     {
         if (DiffReport == null) return;
+        var report = DiffReport;
+        if (PrepareScript(report, "Apply", () => RegFileExporter.BuildRedo(report)) is not { } script) return;
 
         var sfd = new SaveFileDialog
         {
@@ -923,8 +967,7 @@ public sealed class MainViewModel : ObservableObject
         {
             try
             {
-                string regContent = RegFileExporter.GenerateRedoReg(DiffReport);
-                await File.WriteAllTextAsync(sfd.FileName, regContent, System.Text.Encoding.Unicode);
+                await File.WriteAllTextAsync(sfd.FileName, script.Text, System.Text.Encoding.Unicode);
                 StatusMessage = $"Apply script exported to {Path.GetFileName(sfd.FileName)}";
             }
             catch (Exception ex)
@@ -1015,6 +1058,14 @@ public sealed class MainViewModel : ObservableObject
     private async Task ExportThreatRollbackRegAsync()
     {
         if (DiffReport == null || ThreatItems.Count == 0) return;
+        var threatReport = new SnapshotDiffReport
+        {
+            Baseline = DiffReport.Baseline,
+            Target = DiffReport.Target,
+            UncertainKeys = DiffReport.UncertainKeys,
+            AllKeyDiffs = DiffReport.AllKeyDiffs.Where(k => k.IsPersistenceRisk).ToList()
+        };
+        if (PrepareScript(threatReport, "Remediation", () => RegFileExporter.BuildUndo(threatReport)) is not { } script) return;
 
         var sfd = new SaveFileDialog
         {
@@ -1027,16 +1078,7 @@ public sealed class MainViewModel : ObservableObject
         {
             try
             {
-                var persistenceKeys = DiffReport.AllKeyDiffs.Where(k => k.IsPersistenceRisk).ToList();
-                var threatReport = new SnapshotDiffReport
-                {
-                    Baseline = DiffReport.Baseline,
-                    Target = DiffReport.Target,
-                    AllKeyDiffs = persistenceKeys
-                };
-
-                string regContent = RegFileExporter.GenerateUndoReg(threatReport);
-                await File.WriteAllTextAsync(sfd.FileName, regContent, System.Text.Encoding.Unicode);
+                await File.WriteAllTextAsync(sfd.FileName, script.Text, System.Text.Encoding.Unicode);
                 StatusMessage = $"Threat remediation script saved to {Path.GetFileName(sfd.FileName)}";
             }
             catch (Exception ex)
@@ -1075,7 +1117,7 @@ public sealed class MainViewModel : ObservableObject
                     FileName = fi.Name,
                     CreatedAt = fi.LastWriteTime,
                     FileSizeBytes = $"{fi.Length / 1024.0:F1} KB",
-                    ScopePreset = "Saved Snapshot"
+                    ScopePreset = SnapshotSerializer.ReadScopePreset(f)?.ToString() ?? "Unknown scope"
                 });
             }
         }
@@ -1102,7 +1144,7 @@ public sealed class MainViewModel : ObservableObject
             BaselineSnapshot = snapA;
             TargetSnapshot = snapB;
             DiffReport = SnapshotDiffEngine.Compare(snapA, snapB);
-            StatusMessage = $"Compared {SelectedVaultSnapshotA.FileName} vs {SelectedVaultSnapshotB.FileName}: {DiffReport.TotalKeysChanged} keys changed.";
+            StatusMessage = $"Compared {SelectedVaultSnapshotA.FileName} vs {SelectedVaultSnapshotB.FileName}: {DiffReport.TotalKeysChanged} keys changed.{DescribeLimits(DiffReport)}";
             CurrentNavTab = EnterpriseNavTab.DiffInspector;
         }
         catch (Exception ex)
@@ -1130,7 +1172,7 @@ public sealed class MainViewModel : ObservableObject
                 string dest = Path.Combine(VaultDirectory, Path.GetFileName(ofd.FileName));
                 if (File.Exists(dest))
                 {
-                    dest = Path.Combine(VaultDirectory, $"{Path.GetFileNameWithoutExtension(dest)}_{Guid.NewGuid():N[..6]}.wrsd");
+                    dest = Path.Combine(VaultDirectory, $"{Path.GetFileNameWithoutExtension(dest)}_{Guid.NewGuid().ToString("N")[..6]}.wrsd");
                 }
                 File.Copy(ofd.FileName, dest, true);
                 RefreshVaultSnapshots();

@@ -9,6 +9,12 @@ public sealed class SnapshotDiffReport
 
     public List<KeyDiff> AllKeyDiffs { get; init; } = new();
 
+    /// <summary>
+    /// Keys left out of the diff because one of the scans could not read them: present in one snapshot,
+    /// but whether they were added or deleted is unknown. Only the topmost unreadable key is listed.
+    /// </summary>
+    public List<string> UncertainKeys { get; init; } = new();
+
     public int AddedKeysCount => AllKeyDiffs.Count(k => k.ChangeType == DiffChangeType.Added);
     public int DeletedKeysCount => AllKeyDiffs.Count(k => k.ChangeType == DiffChangeType.Deleted);
     public int ModifiedKeysCount => AllKeyDiffs.Count(k => k.ChangeType == DiffChangeType.Modified);

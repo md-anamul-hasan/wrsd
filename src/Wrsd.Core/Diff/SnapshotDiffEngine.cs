@@ -12,13 +12,31 @@ public static class SnapshotDiffEngine
         var sw = Stopwatch.StartNew();
         var keyDiffs = new List<KeyDiff>();
 
-        var allKeyPaths = new HashSet<string>(baseline.Keys.Keys, StringComparer.OrdinalIgnoreCase);
-        allKeyPaths.UnionWith(target.Keys.Keys);
+        var baselineView = new SnapshotView(baseline);
+        var targetView = new SnapshotView(target);
+        var uncertainKeys = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        var allKeyPaths = new HashSet<string>(baselineView.Keys.Keys, StringComparer.OrdinalIgnoreCase);
+        allKeyPaths.UnionWith(targetView.Keys.Keys);
+
+        // Outside the shared scope a key is missing from one snapshot because nobody looked, not because it changed
+        if (!SnapshotScope.IsSame(baseline, target))
+        {
+            var baselineRoots = SnapshotScope.GetRoots(baseline);
+            var targetRoots = SnapshotScope.GetRoots(target);
+            allKeyPaths.RemoveWhere(p => !SnapshotScope.Covers(baselineRoots, p) || !SnapshotScope.Covers(targetRoots, p));
+        }
 
         foreach (var path in allKeyPaths)
         {
-            bool inBaseline = baseline.Keys.TryGetValue(path, out var baseKey);
-            bool inTarget = target.Keys.TryGetValue(path, out var targetKey);
+            bool inBaseline = baselineView.Keys.TryGetValue(path, out var baseKey);
+            bool inTarget = targetView.Keys.TryGetValue(path, out var targetKey);
+
+            if (inBaseline != inTarget && (inBaseline ? targetView : baselineView).FindUnreadableAncestor(path) is { } unreadable)
+            {
+                uncertainKeys.Add(unreadable);
+                continue;
+            }
 
             if (inBaseline && !inTarget)
             {
@@ -90,7 +108,7 @@ public static class SnapshotDiffEngine
                 var valueDiffs = CompareValues(path, baseKey, targetKey);
 
                 // Subkeys comparison
-                bool subkeysChanged = !baseKey.SubKeyNames.OrderBy(s => s, StringComparer.OrdinalIgnoreCase)
+                bool subkeysChanged = !baselineView.IsUnreadable(path) && !targetView.IsUnreadable(path) && !baseKey.SubKeyNames.OrderBy(s => s, StringComparer.OrdinalIgnoreCase)
                     .SequenceEqual(targetKey.SubKeyNames.OrderBy(s => s, StringComparer.OrdinalIgnoreCase), StringComparer.OrdinalIgnoreCase);
 
                 if (valueDiffs.Count > 0 || subkeysChanged)
@@ -118,6 +136,7 @@ public static class SnapshotDiffEngine
             Baseline = baseline,
             Target = target,
             CalculationTime = sw.Elapsed,
+            UncertainKeys = uncertainKeys.ToList(),
             AllKeyDiffs = keyDiffs.OrderBy(k => k.KeyPath, StringComparer.OrdinalIgnoreCase).ToList()
         };
     }
@@ -126,13 +145,18 @@ public static class SnapshotDiffEngine
     {
         var diffs = new List<ValueDiff>();
 
-        var allValueNames = new HashSet<string>(baseKey.Values.Keys, StringComparer.OrdinalIgnoreCase);
-        allValueNames.UnionWith(targetKey.Values.Keys);
+        var baseValues = IgnoreCase(baseKey.Values);
+        var targetValues = IgnoreCase(targetKey.Values);
+        var allValueNames = new HashSet<string>(baseValues.Keys, StringComparer.OrdinalIgnoreCase);
+        allValueNames.UnionWith(targetValues.Keys);
 
         foreach (var valName in allValueNames)
         {
-            bool inBase = baseKey.Values.TryGetValue(valName, out var bVal);
-            bool inTarget = targetKey.Values.TryGetValue(valName, out var tVal);
+            bool inBase = baseValues.TryGetValue(valName, out var bVal);
+            bool inTarget = targetValues.TryGetValue(valName, out var tVal);
+
+            // The value may exist in the other snapshot too, but that scan could not read it
+            if (inBase != inTarget && (inBase ? targetKey : baseKey).ValuesIncomplete) continue;
 
             if (inBase && !inTarget)
             {
@@ -173,5 +197,56 @@ public static class SnapshotDiffEngine
         }
 
         return diffs;
+    }
+
+    /// <summary>Registry names ignore case, but a dictionary loaded from a snapshot file does not.</summary>
+    private static Dictionary<string, T> IgnoreCase<T>(Dictionary<string, T> source)
+    {
+        if (ReferenceEquals(source.Comparer, StringComparer.OrdinalIgnoreCase)) return source;
+        var result = new Dictionary<string, T>(source.Count, StringComparer.OrdinalIgnoreCase);
+        foreach (var (name, item) in source) result[name] = item;
+        return result;
+    }
+
+    /// <summary>Answers whether a key that is missing from a snapshot was really absent when it was taken.</summary>
+    private sealed class SnapshotView
+    {
+        private readonly RegistrySnapshot _snapshot;
+        private readonly HashSet<string> _unreadable;
+
+        public SnapshotView(RegistrySnapshot snapshot)
+        {
+            _snapshot = snapshot;
+            _unreadable = new HashSet<string>(snapshot.UnreadableKeys, StringComparer.OrdinalIgnoreCase);
+            Keys = IgnoreCase(snapshot.Keys);
+        }
+
+        public Dictionary<string, RegistryKeySnapshot> Keys { get; }
+
+        public bool IsUnreadable(string path) => _unreadable.Contains(path);
+
+        /// <summary>The key at or above <paramref name="path"/> that the scan could not read, or null when the key was really absent.</summary>
+        public string? FindUnreadableAncestor(string path)
+        {
+            string current = path;
+            while (true)
+            {
+                if (_unreadable.Contains(current)) return current;
+
+                int slash = current.LastIndexOf('\\');
+                if (slash < 0) return _snapshot.PredatesUnreadableKeys ? path : null;
+
+                string parent = current[..slash];
+                if (Keys.TryGetValue(parent, out var parentKey))
+                {
+                    if (_unreadable.Contains(parent)) return parent;
+                    // Listed by its parent but not captured: it was there and could not be opened
+                    bool listed = parentKey.SubKeyNames.Contains(current[(slash + 1)..], StringComparer.OrdinalIgnoreCase);
+                    return listed ? current : null;
+                }
+
+                current = parent;
+            }
+        }
     }
 }
