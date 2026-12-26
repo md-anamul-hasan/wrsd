@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace Wrsd.Core.Models;
 
 public sealed class RegistrySnapshot
@@ -8,6 +10,19 @@ public sealed class RegistrySnapshot
     public string ScopeDescription { get; init; } = string.Empty;
     public SnapshotScopePreset ScopePreset { get; init; } = SnapshotScopePreset.QuickTriage;
     public TimeSpan Duration { get; set; }
+
+    /// <summary>Whether the scan ran as administrator. Null in snapshots saved by 2.2.0 and earlier, which did not record it.</summary>
+    public bool? IsElevated { get; init; }
+
+    /// <summary>Computer and account the snapshot was taken on; used only to refuse a script made from two different ones.</summary>
+    public string? CapturedOn { get; init; }
+
+    /// <summary>Keys the scan could not open or list. Nothing may be concluded about them or anything below them.</summary>
+    public List<string> UnreadableKeys { get; init; } = new();
+
+    /// <summary>Set on load for snapshots that predate <see cref="UnreadableKeys"/>, where a failed scan root left no trace.</summary>
+    [JsonIgnore]
+    public bool PredatesUnreadableKeys { get; internal set; }
     
     // Flat dictionary mapping KeyPath (uppercase or normalized) -> RegistryKeySnapshot
     public Dictionary<string, RegistryKeySnapshot> Keys { get; init; } = new(StringComparer.OrdinalIgnoreCase);

@@ -15,6 +15,6 @@
    - Inspect side-by-side values (Before vs. After).
    - Check the **Threat Hunter** tab for MITRE ATT&CK persistence hooks (Run keys, services, debugger hijacks).
 5. **Rollback System Changes:**
-   Click "Generate Undo .reg" to export a 1-click script that restores altered registry values.
+   Click "Generate Undo .reg" to export a script that restores altered registry values. The app first shows which keys the script deletes. Create a restore point, open the `.reg` file in a text editor and check every line that starts with `[-` before importing it.
 
 **Automation (CLI):** (needs the shared .NET 10 runtime: Settings & Rules ▸ Command-line tool ▸ Install .NET 10 runtime) `wrsd-cli.exe snapshot baseline.wrsd --preset quick`, then after the change `wrsd-cli.exe snapshot target.wrsd --preset quick`, then `wrsd-cli.exe diff baseline.wrsd target.wrsd --undo-reg rollback.reg --html report.html`. Run `wrsd-cli.exe` without arguments for all options.

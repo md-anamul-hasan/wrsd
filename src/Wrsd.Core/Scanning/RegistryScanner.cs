@@ -1,6 +1,9 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Security;
+using System.Security.Principal;
 using Microsoft.Win32;
+using Microsoft.Win32.SafeHandles;
 using Wrsd.Core.Models;
 
 namespace Wrsd.Core.Scanning;
@@ -67,7 +70,9 @@ public sealed class RegistryScanner
         var snapshot = new RegistrySnapshot
         {
             ScopePreset = preset,
-            ScopeDescription = string.Join("; ", roots)
+            ScopeDescription = string.Join("; ", roots),
+            IsElevated = Environment.IsPrivilegedProcess,
+            CapturedOn = DescribeCaptureSource()
         };
 
         var sw = Stopwatch.StartNew();
@@ -101,7 +106,7 @@ public sealed class RegistryScanner
             }
             catch (Exception ex) when (ex is SecurityException or UnauthorizedAccessException or IOException)
             {
-                // Access denied or unreadable root - ignore and continue
+                snapshot.UnreadableKeys.Add(rootPath);
             }
         }
 
@@ -154,6 +159,7 @@ public sealed class RegistryScanner
         catch
         {
             subKeyNames = Array.Empty<string>();
+            snapshot.UnreadableKeys.Add(currentFullPath);
         }
 
         var keySnapshot = new RegistryKeySnapshot
@@ -171,6 +177,7 @@ public sealed class RegistryScanner
         catch
         {
             valueNames = Array.Empty<string>();
+            keySnapshot.ValuesIncomplete = true;
         }
 
         foreach (var valName in valueNames)
@@ -178,14 +185,14 @@ public sealed class RegistryScanner
             try
             {
                 var kind = MapValueKind(key.GetValueKind(valName));
-                var rawVal = key.GetValue(valName, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
-                var valueSnapshot = RegistryValueSnapshot.Create(valName, kind, rawVal);
-                keySnapshot.Values[valName] = valueSnapshot;
+                keySnapshot.Values[valName] = kind == Wrsd.Core.Models.RegistryValueKind.Unknown
+                    ? ReadUnknownValue(key, valName)
+                    : RegistryValueSnapshot.Create(valName, kind, key.GetValue(valName, null, RegistryValueOptions.DoNotExpandEnvironmentNames));
                 valuesScanned++;
             }
             catch
             {
-                // Value read error
+                keySnapshot.ValuesIncomplete = true;
             }
         }
 
@@ -195,20 +202,57 @@ public sealed class RegistryScanner
         foreach (var subName in subKeyNames)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            string childPath = $"{currentFullPath}\\{subName}";
 
             try
             {
                 using var childKey = key.OpenSubKey(subName, false);
                 if (childKey != null)
                 {
-                    string childPath = $"{currentFullPath}\\{subName}";
                     ScanTree(childKey, childPath, snapshot, ref keysScanned, ref valuesScanned, progress, lastReportSw, totalSw, cancellationToken);
                 }
             }
             catch (Exception ex) when (ex is SecurityException or UnauthorizedAccessException or IOException)
             {
                 // Restricted subkeys (e.g. SAM or protected security keys)
+                snapshot.UnreadableKeys.Add(childPath);
             }
+        }
+    }
+
+    /// <summary>.NET returns no data for types it does not know, so read the type number and bytes directly.</summary>
+    private static RegistryValueSnapshot ReadUnknownValue(RegistryKey key, string name)
+    {
+        uint size = 0;
+        int error = RegQueryValueEx(key.Handle, name, 0, out _, null, ref size);
+        if (error != 0) throw new IOException($"Reading a registry value failed with error {error}.");
+
+        var data = new byte[size];
+        error = RegQueryValueEx(key.Handle, name, 0, out uint type, data, ref size);
+        if (error != 0) throw new IOException($"Reading a registry value failed with error {error}.");
+
+        return new RegistryValueSnapshot
+        {
+            Name = name,
+            Kind = Wrsd.Core.Models.RegistryValueKind.Unknown,
+            RawType = type,
+            RawData = size < data.Length ? data[..(int)size] : data
+        };
+    }
+
+    [DllImport("advapi32.dll", EntryPoint = "RegQueryValueExW", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern int RegQueryValueEx(SafeRegistryHandle key, string name, nint reserved, out uint type, byte[]? data, ref uint size);
+
+    private static string? DescribeCaptureSource()
+    {
+        try
+        {
+            using var identity = WindowsIdentity.GetCurrent();
+            return $"{Environment.MachineName}|{identity.User?.Value}";
+        }
+        catch (Exception ex) when (ex is SecurityException or InvalidOperationException or PlatformNotSupportedException)
+        {
+            return null;
         }
     }
 

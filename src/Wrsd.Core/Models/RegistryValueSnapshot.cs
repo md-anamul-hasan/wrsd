@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.Json.Serialization;
 
 namespace Wrsd.Core.Models;
 
@@ -7,6 +8,10 @@ public sealed class RegistryValueSnapshot : IEquatable<RegistryValueSnapshot>
     public string Name { get; init; } = string.Empty;
     public RegistryValueKind Kind { get; init; } = RegistryValueKind.None;
     public byte[] RawData { get; init; } = Array.Empty<byte>();
+
+    /// <summary>The registry type number of an <see cref="RegistryValueKind.Unknown"/> value, needed to restore it exactly.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public uint? RawType { get; init; }
 
     // Cached string representation for fast display
     private string? _displayValue;
@@ -122,6 +127,7 @@ public sealed class RegistryValueSnapshot : IEquatable<RegistryValueSnapshot>
         if (ReferenceEquals(this, other)) return true;
         if (!string.Equals(Name, other.Name, StringComparison.OrdinalIgnoreCase)) return false;
         if (Kind != other.Kind) return false;
+        if (RawType.HasValue && other.RawType.HasValue && RawType != other.RawType) return false;
         return RawData.AsSpan().SequenceEqual(other.RawData.AsSpan());
     }
 

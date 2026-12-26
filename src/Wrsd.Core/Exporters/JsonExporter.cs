@@ -66,6 +66,7 @@ public static class JsonExporter
                 report.PersistenceRisksCount,
                 report.NoiseKeysCount
             },
+            report.UncertainKeys,
             Changes = filteredKeys
         };
 

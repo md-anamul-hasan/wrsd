@@ -68,6 +68,8 @@ Directory.Build.props  single source of the product version
 
 - Scanning system (`HKLM`) keys needs Administrator rights; without them only what the account can read is captured.
 - A diff reflects everything that changed between the two snapshots, so run it on a quiet machine; noise suppression removes common Windows churn but not all of it.
+- An undo script deletes keys. The app shows what it will delete and refuses to make one from snapshots of different scope, computer or account, but review every line that starts with `[-` before importing it, and create a restore point first.
+- Keys that one of the two scans could not read are left out of the diff and listed in the script and the JSON report. Take both snapshots with the same rights.
 - The Full system preset is thorough but slow and produces large snapshots.
 - `wrsd-cli.exe` needs the shared .NET 10 runtime.
 - Windows 10 (21H2+) and Windows 11, 64-bit only.
@@ -88,4 +90,4 @@ Free code signing for release builds is provided by [SignPath.io](https://about.
 
 Full policy: [docs/PRIVACY.md](docs/PRIVACY.md).
 
-WRSD makes no network connections and has no telemetry or update check. Snapshots and settings stay on your machine.
+WRSD makes no network connections and has no telemetry or update check. Snapshots and settings stay on your machine. Snapshots are not encrypted and can hold secrets that programs keep in the registry, so treat them as private.
